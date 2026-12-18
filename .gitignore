@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# AWS SAM / Credentials
+.aws-sam/
+samconfig.toml
+*.pem
+*.key
+.env
+.env.*
+test-bedrock.json
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+.vercel/
+npm-debug.log*

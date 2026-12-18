@@ -1,0 +1,2 @@
+# Dependencies for IntakeFunction are installed as Linux x86_64 wheels by backend/build.ps1
+# (using intake/requirements-linux.txt) so Windows builds deploy cleanly to AWS Lambda without Docker.

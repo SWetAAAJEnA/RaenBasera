@@ -1,0 +1,384 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: RaenBasera Run - Serverless Winter Dispatch & Intake Stack
+
+Parameters:
+  GroqApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Groq API key for Whisper STT and Strands LLM extraction
+  VolunteerPasscode:
+    Type: String
+    NoEcho: true
+    Default: "vol-demo-2026"
+    Description: Demo passcode for /volunteer actions
+  ShelterPasscode:
+    Type: String
+    NoEcho: true
+    Default: "shelter-demo-2026"
+    Description: Demo passcode for /shelter actions
+  CoordinatorPasscode:
+    Type: String
+    NoEcho: true
+    Default: "coord-demo-2026"
+    Description: Passcode for /coordinator onboarding approvals and single-use invites
+  AllowedOrigin:
+    Type: String
+    Default: "*"
+    Description: Allowed CORS origin (set to Amplify URL in production)
+  GroqChatModel:
+    Type: String
+    Default: "openai/gpt-oss-120b"
+  GroqWhisperModel:
+    Type: String
+    Default: "whisper-large-v3-turbo"
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures:
+      - x86_64
+    Tracing: Active
+
+Resources:
+  RaenBaseraTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  AudioUploadBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - PUT
+              - GET
+              - HEAD
+            AllowedOrigins:
+              - "*"
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: AutoExpireVoiceNotes
+            Status: Enabled
+            ExpirationInDays: 1
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        AllowHeaders:
+          - Content-Type
+          - x-role-passcode
+          - x-reporter-token
+          - x-auth-token
+          - x-coordinator-passcode
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+  IntakeFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: intake/
+      Handler: app.lambda_handler
+      Timeout: 29
+      MemorySize: 512
+      Environment:
+        Variables:
+          AUDIO_BUCKET: !Ref AudioUploadBucket
+          GROQ_API_KEY: !Ref GroqApiKey
+          GROQ_CHAT_MODEL: !Ref GroqChatModel
+          GROQ_WHISPER_MODEL: !Ref GroqWhisperModel
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+                - s3:DeleteObject
+              Resource: !Sub "${AudioUploadBucket.Arn}/*"
+      Events:
+        HealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /health
+            Method: GET
+        UploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /intake/upload-url
+            Method: POST
+        AnalyzeAudio:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /intake/analyze
+            Method: POST
+
+  DispatchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: dispatch/
+      Handler: app.lambda_handler
+      Timeout: 15
+      MemorySize: 256
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref RaenBaseraTable
+          VOLUNTEER_PASSCODE: !Ref VolunteerPasscode
+          SHELTER_PASSCODE: !Ref ShelterPasscode
+          COORDINATOR_PASSCODE: !Ref CoordinatorPasscode
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref RaenBaseraTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cloudwatch:PutMetricData
+              Resource: "*"
+              Condition:
+                StringEquals:
+                  cloudwatch:namespace: RaenBaseraRun
+      Events:
+        OverdueSweepSchedule:
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Description: Check for stalled 10m+ shelter and transit cases every 5 minutes
+            Enabled: true
+        AuthVerify:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/verify
+            Method: POST
+        AuthSignup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/signup
+            Method: POST
+        AuthLogin:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/login
+            Method: POST
+        AuthMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/me
+            Method: GET
+        AuthProfile:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /auth/profile
+            Method: POST
+        CoordinatorProxyGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /coordinator/{proxy+}
+            Method: GET
+        CoordinatorProxyPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /coordinator/{proxy+}
+            Method: POST
+        ResourcesGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /resources
+            Method: GET
+        ResourcesProxyPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /resources/{proxy+}
+            Method: POST
+        CasesGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /cases
+            Method: GET
+        CasesPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /cases
+            Method: POST
+        CasesProxyGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /cases/{proxy+}
+            Method: GET
+        CasesProxyPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /cases/{proxy+}
+            Method: POST
+
+  IntakeErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-IntakeErrors"
+      AlarmDescription: Alerts if IntakeFunction logs any errors in a 5-minute window
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref IntakeFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  DispatchErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-DispatchErrors"
+      AlarmDescription: Alerts if DispatchFunction logs any errors in a 5-minute window
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DispatchFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  RaenBaseraOpsDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}-Ops"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Lambda Invocations & Errors",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 300,
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${IntakeFunction}" ],
+                  [ ".", "Errors", ".", "." ],
+                  [ ".", "Invocations", ".", "${DispatchFunction}" ],
+                  [ ".", "Errors", ".", "." ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "API Gateway Traffic, Conflicts (4xx) & Server Errors (5xx)",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 300,
+                "metrics": [
+                  [ "AWS/ApiGateway", "Count", "ApiId", "${HttpApi}" ],
+                  [ ".", "4xx", ".", "." ],
+                  [ ".", "5xx", ".", "." ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "EventBridge Overdue Watchdog (5-Min Sweep)",
+                "region": "${AWS::Region}",
+                "stat": "Maximum",
+                "period": 300,
+                "metrics": [
+                  [ "RaenBaseraRun", "ActiveCases" ],
+                  [ ".", "OverdueCases" ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB Consumed Capacity",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 300,
+                "metrics": [
+                  [ "AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${RaenBaseraTable}" ],
+                  [ ".", "ConsumedWriteCapacityUnits", ".", "." ]
+                ]
+              }
+            }
+          ]
+        }
+
+Outputs:
+  ApiUrl:
+    Description: API Gateway HTTP API Base URL
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  TableName:
+    Description: DynamoDB Table Name
+    Value: !Ref RaenBaseraTable
+  AudioBucketName:
+    Description: S3 Bucket for temporary voice notes
+    Value: !Ref AudioUploadBucket
+  DashboardUrl:
+    Description: CloudWatch Operations Dashboard URL
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${AWS::StackName}-Ops"
