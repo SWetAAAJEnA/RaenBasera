@@ -109,6 +109,7 @@ Resources:
           - Content-Type
           - x-role-passcode
           - x-reporter-token
+          - x-donor-token
           - x-auth-token
           - x-coordinator-passcode
       DefaultRouteSettings:
@@ -265,6 +266,36 @@ Resources:
             ApiId: !Ref HttpApi
             Path: /cases/{proxy+}
             Method: POST
+        DonationsGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /donations
+            Method: GET
+        DonationsPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /donations
+            Method: POST
+        DonationsProxyGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /donations/{proxy+}
+            Method: GET
+        DonationsProxyPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /donations/{proxy+}
+            Method: POST
+        ImpactGet:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /impact
+            Method: GET
 
   IntakeErrorsAlarm:
     Type: AWS::CloudWatch::Alarm

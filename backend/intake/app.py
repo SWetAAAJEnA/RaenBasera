@@ -76,9 +76,12 @@ def _detect_safety_keywords(text: str) -> tuple[bool, bool]:
 def _keyword_fallback_draft(transcript: str) -> dict[str, Any]:
     lowered = transcript.lower()
     medical, child_alone = _detect_safety_keywords(transcript)
-    case_type = "TRANSFER" if any(
-        w in lowered for w in ("shelter", "raen basera", "raenbasera", "bed", "bistar", "indoor", "chhat")
-    ) else "BLANKET"
+    if any(w in lowered for w in ("shelter", "raen basera", "raenbasera", "bed", "bistar", "indoor", "chhat")):
+        case_type = "TRANSFER"
+    elif any(w in lowered for w in ("jacket", "sweater", "coat", "hoodie", "garam kapde", "warm clothes", "woolen")):
+        case_type = "JACKET"
+    else:
+        case_type = "BLANKET"
 
     zone = ""
     if any(w in lowered for w in ("station", "railway", "north")):
@@ -149,10 +152,10 @@ def _extract_with_strands(transcript: str) -> dict[str, Any]:
     system_prompt = (
         "You extract structured winter street-outreach intake fields from Hindi, Hinglish, or English voice transcripts. "
         "Return ONLY valid JSON with these exact keys: "
-        '{"type":"BLANKET"|"TRANSFER","zone":"NORTH_STATION"|"CENTRAL_MARKET"|"RIVERFRONT_GHAT"|"OLD_BUS_STAND"|"",'
+        '{"type":"BLANKET"|"JACKET"|"TRANSFER","zone":"NORTH_STATION"|"CENTRAL_MARKET"|"RIVERFRONT_GHAT"|"OLD_BUS_STAND"|"",'
         '"landmark":string,"quantity":integer,"moreThanFive":boolean,"consent":boolean,"medicalEmergency":boolean,"childAlone":boolean,"notes":string}. '
         "Rules: "
-        "1) type is TRANSFER only if indoor shelter/bed/raen basera is requested; otherwise BLANKET. "
+        "1) type is TRANSFER if indoor shelter/bed/raen basera is requested; JACKET if jacket/sweater/warm coat/woolen clothes are requested; otherwise BLANKET. "
         "2) Map location hints to one of the 4 preset zones if clear, otherwise empty string. "
         "3) quantity must be between 1 and 5 (for TRANSFER always 1). If more than 5 blankets are requested, set quantity=5 and moreThanFive=true. "
         "4) consent is true only if the person explicitly agreed to go to a shelter. "
@@ -172,13 +175,14 @@ def _extract_with_strands(transcript: str) -> dict[str, Any]:
     parsed = json.loads(match.group(0))
     kw_medical, kw_child = _detect_safety_keywords(transcript)
 
-    case_type = "TRANSFER" if parsed.get("type") == "TRANSFER" else "BLANKET"
+    raw_type = str(parsed.get("type") or "").upper()
+    case_type = raw_type if raw_type in ("TRANSFER", "JACKET", "BLANKET") else "BLANKET"
     zone = parsed.get("zone") if parsed.get("zone") in PRESET_ZONES else ""
     try:
         raw_qty = int(parsed.get("quantity") or 1)
     except (TypeError, ValueError):
         raw_qty = 1
-    more_than_five = (bool(parsed.get("moreThanFive")) or raw_qty > 5) if case_type == "BLANKET" else False
+    more_than_five = (bool(parsed.get("moreThanFive")) or raw_qty > 5) if case_type in ("BLANKET", "JACKET") else False
     qty = 1 if case_type == "TRANSFER" else max(1, min(5, raw_qty))
 
     return {

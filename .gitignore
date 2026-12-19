@@ -7,6 +7,7 @@ __pycache__/
 # AWS SAM / Credentials
 .aws-sam/
 samconfig.toml
+packaged.yaml
 *.pem
 *.key
 .env
@@ -19,3 +20,4 @@ node_modules/
 out/
 .vercel/
 npm-debug.log*
+*.tsbuildinfo
