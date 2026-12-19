@@ -12,6 +12,7 @@ packaged.yaml
 *.key
 .env
 .env.*
+!.env.local.example
 test-bedrock.json
 
 # Node / Next.js
