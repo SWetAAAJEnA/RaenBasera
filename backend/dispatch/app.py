@@ -108,7 +108,11 @@ def _headers(event: dict[str, Any]) -> dict[str, str]:
 
 
 def _auth_secret() -> bytes:
-    raw = os.environ.get("AUTH_SECRET") or f"{TABLE_NAME}:{VOLUNTEER_PASSCODE}:{SHELTER_PASSCODE}"
+    raw = os.environ.get("AUTH_SECRET")
+    if not raw:
+        if os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+            raise RuntimeError("AUTH_SECRET environment variable must be configured.")
+        raw = f"local-dev-secret:{TABLE_NAME}:{VOLUNTEER_PASSCODE}:{SHELTER_PASSCODE}"
     return hashlib.sha256(raw.encode("utf-8")).digest()
 
 
@@ -292,11 +296,12 @@ def _put_resource(
         return _table().get_item(Key={"PK": f"RES#{rid}", "SK": "META"}).get("Item") or item
 
 
-def _ensure_shelter_resource(user_item: dict[str, Any]) -> dict[str, Any]:
+def _ensure_shelter_resource(user_item: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     uname = str(user_item["username"]).lower()
-    slug = re.sub(r"[^A-Z0-9]+", "-", uname.upper()).strip("-")[:20] or uuid.uuid4().hex[:6].upper()
-    rid = str(user_item.get("shelterResourceId") or f"SHELTER-{slug}")
-    hub_id = str(user_item.get("blanketHubResourceId") or f"HUB-{slug}")
+    uhash = hashlib.sha1(uname.encode("utf-8")).hexdigest()[:4].upper()
+    slug = re.sub(r"[^A-Z0-9]+", "-", uname.upper()).strip("-")[:18] or uhash
+    rid = str(user_item.get("shelterResourceId") or f"SHELTER-{slug}-{uhash}")
+    hub_id = str(user_item.get("blanketHubResourceId") or f"HUB-{slug}-{uhash}")
 
     zid, zlabel = _normalize_zone(user_item.get("zone") or "NORTH_STATION")
     if not zid:
@@ -316,7 +321,7 @@ def _ensure_shelter_resource(user_item: dict[str, Any]) -> dict[str, Any]:
     now = _now_iso()
     res_item = _put_resource(rid, "SHELTER", shelter_name, zid, zlabel, free_beds, address_hint, now)
     hub_name = f"{shelter_name[:64]} Blanket Desk"
-    _put_resource(hub_id, "BLANKET_HUB", hub_name, zid, zlabel, free_blankets, address_hint, now)
+    hub_item = _put_resource(hub_id, "BLANKET_HUB", hub_name, zid, zlabel, free_blankets, address_hint, now)
 
     try:
         _table().update_item(
@@ -327,7 +332,7 @@ def _ensure_shelter_resource(user_item: dict[str, Any]) -> dict[str, Any]:
         )
     except ClientError:
         pass
-    return res_item
+    return res_item, hub_item
 
 
 def _public_user(item: dict[str, Any]) -> dict[str, Any]:
@@ -430,12 +435,58 @@ def _check_coordinator(event: dict[str, Any]) -> bool:
     return bool(code) and secrets.compare_digest(code, COORDINATOR_PASSCODE)
 
 
+def _require_shelter_ownership(event: dict[str, Any], resource_id: str) -> dict[str, Any] | None:
+    if _check_coordinator(event):
+        return None
+    role, status_code, err_msg = _check_role_detail(event, ("shelter",))
+    if not role:
+        return _resp(status_code, {"error": err_msg})
+    auth_user = _get_auth_user(event)
+    if auth_user and auth_user.get("role") == "shelter":
+        u_item = _table().get_item(Key={"PK": f"USER#{auth_user['u']}", "SK": "META"}).get("Item") or {}
+        assigned_rid = u_item.get("shelterResourceId")
+        assigned_hid = u_item.get("blanketHubResourceId")
+        if not assigned_rid or resource_id not in (assigned_rid, assigned_hid):
+            return _resp(403, {"error": "You are only authorized to manage your own shelter and blanket desk."})
+    return None
+
+
+def _require_volunteer_owner(event: dict[str, Any], item: dict[str, Any]) -> dict[str, Any] | None:
+    if _check_coordinator(event):
+        return None
+    role, status_code, err_msg = _check_role_detail(event, ("volunteer",))
+    if not role:
+        return _resp(status_code, {"error": err_msg})
+    owner_u = item.get("volunteerUsername")
+    if owner_u:
+        auth_user = _get_auth_user(event)
+        if not auth_user or str(auth_user.get("u") or "") != str(owner_u):
+            return _resp(403, {"error": f"Claimed by {item.get('volunteer') or 'another volunteer'}; only they can update this step."})
+    return None
+
+
 def _table():
     return dynamodb.Table(TABLE_NAME)
 
 
+def _query_all_gsi1(gsi_pk: str, scan_forward: bool = False) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    kwargs: dict[str, Any] = {
+        "IndexName": "GSI1",
+        "KeyConditionExpression": Key("GSI1PK").eq(gsi_pk),
+        "ScanIndexForward": scan_forward,
+    }
+    while True:
+        resp = _table().query(**kwargs)
+        items.extend(resp.get("Items", []))
+        if "LastEvaluatedKey" not in resp:
+            break
+        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+    return items
+
+
 def _gen_case_id() -> str:
-    return f"RB-{uuid.uuid4().hex[:6].upper()}"
+    return f"RB-{uuid.uuid4().hex[:8].upper()}"
 
 
 def _gen_delivery_code() -> str:
@@ -482,7 +533,6 @@ def _enrich_case(
 
     out = {
         "caseId": item["caseId"],
-        "requestId": item.get("requestId"),
         "type": item["type"],
         "status": item["status"],
         "version": int(item["version"]),
@@ -519,6 +569,7 @@ def _enrich_case(
         out["reporterPhone"] = item.get("reporterPhone")
         out["reporterDisplayName"] = item.get("reporterDisplayName")
     if include_secret:
+        out["requestId"] = item.get("requestId")
         out["deliveryCode"] = item.get("deliveryCode")
         out["reporterToken"] = item.get("reporterToken")
     return out
@@ -530,31 +581,14 @@ def _get_case(case_id: str) -> dict[str, Any] | None:
 
 
 def _list_all_cases() -> list[dict[str, Any]]:
-    resp = _table().query(
-        IndexName="GSI1",
-        KeyConditionExpression=Key("GSI1PK").eq("CASES"),
-        ScanIndexForward=False,
-    )
-    return resp.get("Items", [])
+    return _query_all_gsi1("CASES", scan_forward=False)
 
 
 def _list_resources(resource_type: str | None = None, zone: str | None = None) -> list[dict[str, Any]]:
     if resource_type:
-        resp = _table().query(
-            IndexName="GSI1",
-            KeyConditionExpression=Key("GSI1PK").eq(f"TYPE#{resource_type}"),
-        )
-        items = resp.get("Items", [])
+        items = _query_all_gsi1(f"TYPE#{resource_type}", scan_forward=True)
     else:
-        s_items = _table().query(
-            IndexName="GSI1",
-            KeyConditionExpression=Key("GSI1PK").eq("TYPE#SHELTER"),
-        ).get("Items", [])
-        b_items = _table().query(
-            IndexName="GSI1",
-            KeyConditionExpression=Key("GSI1PK").eq("TYPE#BLANKET_HUB"),
-        ).get("Items", [])
-        items = s_items + b_items
+        items = _query_all_gsi1("TYPE#SHELTER", scan_forward=True) + _query_all_gsi1("TYPE#BLANKET_HUB", scan_forward=True)
 
     if zone:
         items = [x for x in items if x.get("zone") == zone]
@@ -576,12 +610,18 @@ def _find_duplicate_cases(zone: str, landmark: str) -> list[str]:
     return matches
 
 
+def _kw_match(lowered: str, kw: str) -> bool:
+    if " " in kw:
+        return kw in lowered
+    return bool(re.search(rf"\b{re.escape(kw)}\b", lowered))
+
+
 def _detect_safety(text: str, medical_flag: bool, child_flag: bool) -> tuple[str | None, str | None]:
     lowered = text.lower()
-    if medical_flag or any(kw in lowered for kw in MEDICAL_KEYWORDS):
-        return "MEDICAL", "112 / 108"
-    if child_flag or any(kw in lowered for kw in CHILD_KEYWORDS):
+    if child_flag or any(_kw_match(lowered, kw) for kw in CHILD_KEYWORDS):
         return "CHILD_ALONE", "1098 / 112"
+    if medical_flag or any(_kw_match(lowered, kw) for kw in MEDICAL_KEYWORDS):
+        return "MEDICAL", "112 / 108"
     return None, None
 
 
@@ -655,6 +695,9 @@ def _try_reserve_for_existing_case(
             return _get_case(case_id)  # type: ignore[return-value]
         except ClientError as exc:
             if exc.response["Error"]["Code"] == "TransactionCanceledException":
+                reasons = exc.response.get("CancellationReasons") or []
+                if reasons and reasons[0].get("Code") == "ConditionalCheckFailed":
+                    return _get_case(case_id)  # type: ignore[return-value]
                 continue
             raise
 
@@ -710,16 +753,32 @@ def _handle_create_case(body: dict[str, Any], event: dict[str, Any]) -> dict[str
             pass
 
     # Check idempotency record first
+    def _idempotent_resp(existing_case: dict[str, Any]) -> dict[str, Any]:
+        req_tok = _headers(event).get("x-reporter-token") or str(body.get("reporterToken") or "")
+        owner_u = existing_case.get("reporterUsername")
+        created_dt = _parse_iso(existing_case.get("createdAt"))
+        recent_anon = bool(
+            not owner_u
+            and created_dt
+            and (dt.datetime.now(dt.timezone.utc) - created_dt).total_seconds() < 120
+        )
+        can_see_secret = bool(
+            (owner_u and reporter_username == owner_u)
+            or (req_tok and secrets.compare_digest(req_tok, str(existing_case.get("reporterToken") or "")))
+            or recent_anon
+        )
+        return _resp(200, {
+            "case": _enrich_case(existing_case, include_secret=can_see_secret),
+            "duplicateWarning": False,
+            "duplicateCaseIds": [],
+            "idempotentHit": True,
+        })
+
     existing_req = _table().get_item(Key={"PK": f"REQ#{request_id}", "SK": "META"}).get("Item")
     if existing_req:
         existing_case = _get_case(existing_req["caseId"])
         if existing_case:
-            return _resp(200, {
-                "case": _enrich_case(existing_case, include_secret=True),
-                "duplicateWarning": False,
-                "duplicateCaseIds": [],
-                "idempotentHit": True,
-            })
+            return _idempotent_resp(existing_case)
 
     referral_reason, referral_target = _detect_safety(
         f"{landmark} {notes}",
@@ -785,12 +844,22 @@ def _handle_create_case(body: dict[str, Any], event: dict[str, Any]) -> dict[str
             "caseId": case_id,
             "createdAt": now,
         }
-        ddb_client.transact_write_items(
-            TransactItems=[
-                {"Put": {"TableName": TABLE_NAME, "Item": _to_ddb_item(req_item), "ConditionExpression": "attribute_not_exists(PK)"}},
-                {"Put": {"TableName": TABLE_NAME, "Item": _to_ddb_item(case_item), "ConditionExpression": "attribute_not_exists(PK)"}},
-            ]
-        )
+        try:
+            ddb_client.transact_write_items(
+                TransactItems=[
+                    {"Put": {"TableName": TABLE_NAME, "Item": _to_ddb_item(req_item), "ConditionExpression": "attribute_not_exists(PK)"}},
+                    {"Put": {"TableName": TABLE_NAME, "Item": _to_ddb_item(case_item), "ConditionExpression": "attribute_not_exists(PK)"}},
+                ]
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "TransactionCanceledException":
+                existing_req = _table().get_item(Key={"PK": f"REQ#{request_id}", "SK": "META"}).get("Item")
+                if existing_req:
+                    existing_case = _get_case(existing_req["caseId"])
+                    if existing_case:
+                        return _idempotent_resp(existing_case)
+                return _resp(409, {"error": "Case creation conflicted concurrently; please retry."})
+            raise
         return _resp(201, {
             "case": _enrich_case(case_item, include_secret=True),
             "duplicateWarning": len(dup_ids) > 0,
@@ -890,12 +959,7 @@ def _handle_create_case(body: dict[str, Any], event: dict[str, Any]) -> dict[str
                 if existing_req:
                     existing_case = _get_case(existing_req["caseId"])
                     if existing_case:
-                        return _resp(200, {
-                            "case": _enrich_case(existing_case, include_secret=True),
-                            "duplicateWarning": False,
-                            "duplicateCaseIds": [],
-                            "idempotentHit": True,
-                        })
+                        return _idempotent_resp(existing_case)
                 continue
             raise
 
@@ -949,12 +1013,22 @@ def _handle_create_case(body: dict[str, Any], event: dict[str, Any]) -> dict[str
         "caseId": case_id,
         "createdAt": now,
     }
-    ddb_client.transact_write_items(
-        TransactItems=[
-            {"Put": {"TableName": TABLE_NAME, "Item": _to_ddb_item(req_item), "ConditionExpression": "attribute_not_exists(PK)"}},
-            {"Put": {"TableName": TABLE_NAME, "Item": _to_ddb_item(waiting_item), "ConditionExpression": "attribute_not_exists(PK)"}},
-        ]
-    )
+    try:
+        ddb_client.transact_write_items(
+            TransactItems=[
+                {"Put": {"TableName": TABLE_NAME, "Item": _to_ddb_item(req_item), "ConditionExpression": "attribute_not_exists(PK)"}},
+                {"Put": {"TableName": TABLE_NAME, "Item": _to_ddb_item(waiting_item), "ConditionExpression": "attribute_not_exists(PK)"}},
+            ]
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "TransactionCanceledException":
+            existing_req = _table().get_item(Key={"PK": f"REQ#{request_id}", "SK": "META"}).get("Item")
+            if existing_req:
+                existing_case = _get_case(existing_req["caseId"])
+                if existing_case:
+                    return _idempotent_resp(existing_case)
+            return _resp(409, {"error": "Case creation conflicted concurrently; please retry."})
+        raise
     return _resp(201, {
         "case": _enrich_case(waiting_item, include_secret=True),
         "duplicateWarning": len(dup_ids) > 0,
@@ -966,7 +1040,9 @@ def _handle_update_stock(resource_id: str, body: dict[str, Any], event: dict[str
     blocked = _blocked_staff_token(event)
     if blocked:
         return blocked
-    if not _check_coordinator(event) and not _check_role(event, ("shelter", "volunteer")):
+    is_coord = _check_coordinator(event)
+    role = None if is_coord else _check_role(event, ("shelter", "volunteer"))
+    if not is_coord and not role:
         return _resp(401, {"error": "Invalid role passcode."})
 
     has_free = "freeCount" in body and body.get("freeCount") is not None
@@ -978,6 +1054,15 @@ def _handle_update_stock(resource_id: str, body: dict[str, Any], event: dict[str
     res = _table().get_item(Key={"PK": f"RES#{resource_id}", "SK": "META"}).get("Item")
     if not res:
         return _resp(404, {"error": "Resource not found."})
+
+    if not is_coord:
+        if role == "volunteer":
+            if res.get("resourceType") != "BLANKET_HUB":
+                return _resp(403, {"error": "Volunteers can only adjust blanket/jacket hub stock, not shelter beds."})
+        else:
+            own_err = _require_shelter_ownership(event, resource_id)
+            if own_err:
+                return own_err
 
     now = _now_iso()
     set_parts = ["lastUpdated = :now", "GSI1SK = :gsk"]
@@ -994,8 +1079,11 @@ def _handle_update_stock(resource_id: str, body: dict[str, Any], event: dict[str
         held = int(res.get("heldCount", 0))
         if new_free < held:
             return _resp(409, {"error": f"Cannot set freeCount ({new_free}) below currently held beds/sets ({held})."})
-        cond_parts.append("heldCount = :h")
-        expr_vals[":h"] = held
+        if "heldCount" in res:
+            cond_parts.append("heldCount = :h")
+            expr_vals[":h"] = held
+        else:
+            cond_parts.append("attribute_not_exists(heldCount)")
         expr_vals[":f"] = new_free
         expr_vals[":a"] = new_free - held
         set_parts.extend(["freeCount = :f", "availableCount = :a"])
@@ -1013,6 +1101,8 @@ def _handle_update_stock(resource_id: str, body: dict[str, Any], event: dict[str
         if "jacketsHeld" in res:
             cond_parts.append("jacketsHeld = :jh")
             expr_vals[":jh"] = j_held
+        else:
+            cond_parts.append("attribute_not_exists(jacketsHeld)")
         expr_vals[":jc"] = new_jackets
         expr_vals[":jhl"] = j_held
         expr_vals[":ja"] = new_jackets - j_held
@@ -1048,18 +1138,9 @@ def _handle_update_needs(resource_id: str, body: dict[str, Any], event: dict[str
     blocked = _blocked_staff_token(event)
     if blocked:
         return blocked
-    is_coord = _check_coordinator(event)
-    if not is_coord and not _check_role(event, ("shelter",)):
-        return _resp(401, {"error": "Shelter or coordinator access required."})
-
-    if not is_coord:
-        auth_user = _get_auth_user(event)
-        if auth_user and auth_user.get("role") == "shelter":
-            u_item = _table().get_item(Key={"PK": f"USER#{auth_user['u']}", "SK": "META"}).get("Item") or {}
-            assigned_rid = u_item.get("shelterResourceId")
-            assigned_hid = u_item.get("blanketHubResourceId")
-            if assigned_rid and resource_id not in (assigned_rid, assigned_hid):
-                return _resp(403, {"error": "You can only update needs for your own shelter."})
+    own_err = _require_shelter_ownership(event, resource_id)
+    if own_err:
+        return own_err
 
     res = _table().get_item(Key={"PK": f"RES#{resource_id}", "SK": "META"}).get("Item")
     if not res:
@@ -1129,9 +1210,9 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
             case_item["zone"], case_type, quantity,
             excluded,
         )
-        if updated.get("status") == "WAITING" and excluded:
+        if updated.get("status") == "WAITING" and int(updated.get("version") or 0) == expected_version and excluded:
             updated = _try_reserve_for_existing_case(
-                case_id, int(updated["version"]), "WAITING",
+                case_id, expected_version, "WAITING",
                 case_item["zone"], case_type, quantity,
                 [],
                 clear_excluded=True,
@@ -1169,11 +1250,12 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
         return _resp(200, {"case": _enrich_case(updated)})
 
     if action == "shelter-accept":
-        if not _check_role(event, ("shelter",)):
-            return _resp(401, {"error": "Shelter passcode required."})
         shelter_id = str(body.get("shelterId") or "").strip()
         if not shelter_id:
             return _resp(400, {"error": "shelterId is required."})
+        own_err = _require_shelter_ownership(event, shelter_id)
+        if own_err:
+            return own_err
         if status != "AWAITING_SHELTER" or case_item.get("resourceId") != shelter_id:
             return _resp(409, {"error": "Case is no longer assigned to this shelter."})
         try:
@@ -1202,6 +1284,10 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
             return _resp(409, {"error": f"Cannot {action} when status is {status}."})
         if action == "shelter-decline" and case_item.get("resourceId") != shelter_id:
             return _resp(409, {"error": "Case is no longer assigned to this shelter."})
+        if role == "shelter":
+            own_err = _require_shelter_ownership(event, str(case_item["resourceId"]))
+            if own_err:
+                return own_err
 
         held_rid = case_item["resourceId"]
         excluded = list(case_item.get("excludedShelters") or [])
@@ -1284,8 +1370,9 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
         return _resp(200, {"case": _enrich_case(_get_case(case_id))})  # type: ignore[arg-type]
 
     if action == "release":
-        if not _check_role(event, ("volunteer",)):
-            return _resp(401, {"error": "Volunteer passcode required."})
+        vol_err = _require_volunteer_owner(event, case_item)
+        if vol_err:
+            return vol_err
         if status != "CLAIMED":
             return _resp(409, {"error": "Only CLAIMED cases can be released."})
         try:
@@ -1306,8 +1393,9 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
         return _resp(200, {"case": _enrich_case(_get_case(case_id))})  # type: ignore[arg-type]
 
     if action == "pickup":
-        if not _check_role(event, ("volunteer",)):
-            return _resp(401, {"error": "Volunteer passcode required."})
+        vol_err = _require_volunteer_owner(event, case_item)
+        if vol_err:
+            return vol_err
         if status != "CLAIMED":
             return _resp(409, {"error": "Only CLAIMED cases can be picked up."})
         try:
@@ -1338,13 +1426,14 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
                 return _resp(401, {"error": "Invalid reporter link token."})
             closure_note = "reporter_confirmed"
         else:
-            if not _check_role(event, ("volunteer",)):
-                return _resp(401, {"error": "Volunteer passcode required."})
+            vol_err = _require_volunteer_owner(event, case_item)
+            if vol_err:
+                return vol_err
+            if case_item.get("codeLocked"):
+                return _resp(403, {"error": "Code entry locked after 3 wrong tries. Reporter must confirm or reset code."})
             if mode == "volunteer_confirmed":
                 closure_note = "volunteer_confirmed"
             elif mode == "code":
-                if case_item.get("codeLocked"):
-                    return _resp(403, {"error": "Code entry locked after 3 wrong tries. Reporter must confirm or reset code."})
                 submitted_code = str(body.get("code") or "").strip()
                 if submitted_code != str(case_item.get("deliveryCode") or ""):
                     new_attempts = int(case_item.get("codeAttempts") or 0) + 1
@@ -1420,8 +1509,8 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
         vol_u = case_item.get("volunteerUsername") or (
             auth_user["u"] if auth_user and auth_user.get("role") == "volunteer" else None
         )
-        _increment_closed_count(vol_u)
-        _increment_closed_count(case_item.get("reporterUsername"))
+        for u in {str(x).lower() for x in (vol_u, case_item.get("reporterUsername")) if x}:
+            _increment_closed_count(u)
         return _resp(200, {"case": _enrich_case(updated, include_secret=(mode == "reporter_confirmed"))})  # type: ignore[arg-type]
 
     if action == "reset-code":
@@ -1431,20 +1520,28 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
         if case_type not in ("BLANKET", "JACKET") or status not in ACTIVE_STATUSES:
             return _resp(409, {"error": "Code reset is only available for active blanket or jacket cases."})
         new_code = _gen_delivery_code()
-        _table().update_item(
-            Key={"PK": f"CASE#{case_id}", "SK": "META"},
-            ConditionExpression="version = :v",
-            UpdateExpression="SET deliveryCode = :dc, codeAttempts = :z, codeLocked = :f, version = version + :one, updatedAt = :now",
-            ExpressionAttributeValues={
-                ":v": expected_version, ":dc": new_code, ":z": 0, ":f": False, ":one": 1, ":now": now,
-            },
-        )
+        try:
+            _table().update_item(
+                Key={"PK": f"CASE#{case_id}", "SK": "META"},
+                ConditionExpression="version = :v",
+                UpdateExpression="SET deliveryCode = :dc, codeAttempts = :z, codeLocked = :f, version = version + :one, updatedAt = :now",
+                ExpressionAttributeValues={
+                    ":v": expected_version, ":dc": new_code, ":z": 0, ":f": False, ":one": 1, ":now": now,
+                },
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+                return _resp(409, {"error": "Case changed concurrently; please refresh."})
+            raise
         return _resp(200, {"case": _enrich_case(_get_case(case_id), include_secret=True)})  # type: ignore[arg-type]
 
     if action == "shelter-confirm-arrival":
-        if not _check_role(event, ("shelter",)):
-            return _resp(401, {"error": "Shelter passcode required."})
         shelter_id = str(body.get("shelterId") or "").strip()
+        if not shelter_id:
+            return _resp(400, {"error": "shelterId is required."})
+        own_err = _require_shelter_ownership(event, shelter_id)
+        if own_err:
+            return own_err
         if case_type != "TRANSFER" or status != "IN_TRANSIT" or case_item.get("resourceId") != shelter_id:
             return _resp(409, {"error": "Case is not IN_TRANSIT to this shelter."})
         try:
@@ -1488,19 +1585,28 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
                 return _resp(409, {"error": "Case changed concurrently; please refresh."})
             raise
         auth_user = _get_auth_user(event)
-        if auth_user and auth_user.get("role") == "shelter":
-            _increment_closed_count(str(auth_user["u"]))
-        _increment_closed_count(case_item.get("volunteerUsername"))
-        _increment_closed_count(case_item.get("reporterUsername"))
+        sh_u = str(auth_user["u"]) if auth_user and auth_user.get("role") == "shelter" else None
+        for u in {str(x).lower() for x in (sh_u, case_item.get("volunteerUsername"), case_item.get("reporterUsername")) if x}:
+            _increment_closed_count(u)
         return _resp(200, {"case": _enrich_case(_get_case(case_id))})  # type: ignore[arg-type]
 
     if action == "person-declines-shelter":
-        if not _check_role(event, ("volunteer", "shelter")):
+        role = _check_role(event, ("volunteer", "shelter"))
+        if not role:
             return _resp(401, {"error": "Passcode required."})
         if case_type != "TRANSFER" or status not in ACTIVE_STATUSES or status == "WAITING":
             return _resp(409, {"error": "Person declines shelter applies to active transfer cases with a shelter step."})
 
         held_rid = case_item.get("resourceId")
+        if role == "shelter" and held_rid:
+            own_err = _require_shelter_ownership(event, str(held_rid))
+            if own_err:
+                return own_err
+        if role == "volunteer":
+            vol_err = _require_volunteer_owner(event, case_item)
+            if vol_err:
+                return vol_err
+
         new_code = _gen_delivery_code()
         tx_items: list[dict[str, Any]] = [
             {
@@ -1509,12 +1615,12 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
                     "Key": {"PK": {"S": f"CASE#{case_id}"}, "SK": {"S": "META"}},
                     "ConditionExpression": (
                         "version = :v AND #st = :expSt AND "
-                        + ("resourceId = :rid" if held_rid else "attribute_not_exists(resourceId) OR resourceId = :null")
+                        + ("resourceId = :rid" if held_rid else "(attribute_not_exists(resourceId) OR resourceId = :null)")
                     ),
                     "UpdateExpression": (
                         "SET #tp = :bl, #st = :w, resourceId = :null, resourceName = :null, "
-                        "volunteer = :null, followUpFlag = :tr, consent = :fl, deliveryCode = :dc, "
-                        "codeAttempts = :z, codeLocked = :fl, awaitingShelterSince = :null, "
+                        "volunteer = :null, volunteerUsername = :null, followUpFlag = :tr, consent = :fl, "
+                        "deliveryCode = :dc, codeAttempts = :z, codeLocked = :fl, awaitingShelterSince = :null, "
                         "inTransitSince = :null, version = version + :one, updatedAt = :now"
                     ),
                     "ExpressionAttributeNames": {"#st": "status", "#tp": "type"},
@@ -1561,8 +1667,9 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
         return _resp(200, {"case": _enrich_case(updated)})
 
     if action == "cancel":
-        if not _check_role(event, ("volunteer",)):
-            return _resp(401, {"error": "Volunteer passcode required."})
+        vol_err = _require_volunteer_owner(event, case_item)
+        if vol_err:
+            return vol_err
         reason = str(body.get("reason") or "").strip()
         person_left = bool(body.get("personLeft"))
         if not reason:
@@ -1622,16 +1729,21 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
         return _resp(200, {"case": _enrich_case(_get_case(case_id))})  # type: ignore[arg-type]
 
     if action == "refer-emergency":
-        if not _check_role(event, ("volunteer", "shelter")):
+        role = _check_role(event, ("volunteer", "shelter"))
+        if not role:
             return _resp(401, {"error": "Passcode required."})
         emergency_type = str(body.get("emergencyType") or "").strip().upper()
         if emergency_type not in ("MEDICAL", "CHILD_ALONE"):
             return _resp(400, {"error": "emergencyType must be MEDICAL or CHILD_ALONE."})
         if status not in ACTIVE_STATUSES:
             return _resp(409, {"error": f"Cannot refer case in {status}."})
+        held_rid = case_item.get("resourceId")
+        if role == "shelter" and held_rid:
+            own_err = _require_shelter_ownership(event, str(held_rid))
+            if own_err:
+                return own_err
 
         target = "112 / 108" if emergency_type == "MEDICAL" else "1098 / 112"
-        held_rid = case_item.get("resourceId")
         tx_items = [
             {
                 "Update": {
@@ -1682,12 +1794,13 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
         return _resp(200, {"case": _enrich_case(_get_case(case_id))})  # type: ignore[arg-type]
 
     if action == "bulk-followup":
-        if not _check_role(event, ("volunteer",)):
-            return _resp(401, {"error": "Volunteer passcode required."})
+        vol_err = _require_volunteer_owner(event, case_item)
+        if vol_err:
+            return vol_err
         if case_type not in ("BLANKET", "JACKET") or not case_item.get("moreThanFive"):
             return _resp(409, {"error": "Bulk follow-up applies only to 5+ item cases."})
         if status not in ("CLAIMED", "IN_TRANSIT", "CLOSED"):
-            return _resp(409, {"error": "Claim or deliver the starter batch on-site before dispatching remaining blankets."})
+            return _resp(409, {"error": "Claim or deliver the starter batch on-site before dispatching remaining items."})
         if case_item.get("bulkFollowupCreated"):
             return _resp(409, {"error": "Remaining bulk follow-up batch was already created for this case."})
 
@@ -1721,6 +1834,7 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
             "resourceName": None,
             "excludedShelters": [],
             "volunteer": None,
+            "volunteerUsername": None,
             "reporterUsername": case_item.get("reporterUsername"),
             "reporterDisplayName": case_item.get("reporterDisplayName"),
             "reporterPhone": case_item.get("reporterPhone"),
@@ -1738,7 +1852,7 @@ def _handle_case_action(case_id: str, action: str, body: dict[str, Any], event: 
             "referralTarget": None,
             "cancelReason": None,
             "closureNote": None,
-            "notes": f"On-site verified bulk follow-up for {case_id} ({rem_qty} remaining blankets)",
+            "notes": f"On-site verified bulk follow-up for {case_id} ({rem_qty} remaining {'jackets' if case_type == 'JACKET' else 'blankets'})",
             "createdAt": now,
             "updatedAt": now,
             "awaitingShelterSince": None,
@@ -1996,8 +2110,9 @@ def _handle_signup(body: dict[str, Any]) -> dict[str, Any]:
             raise
 
     if role == "shelter" and account_status == "APPROVED":
-        created_res = _ensure_shelter_resource(user_item)
+        created_res, created_hub = _ensure_shelter_resource(user_item)
         user_item["shelterResourceId"] = created_res["resourceId"]
+        user_item["blanketHubResourceId"] = created_hub["resourceId"]
 
     token = _sign_token(username, display_name[:60], role)
     return _resp(201, {"token": token, "user": _public_user(user_item)})
@@ -2028,14 +2143,19 @@ def _handle_profile_update(body: dict[str, Any], event: dict[str, Any]) -> dict[
     phone, phone_err = _clean_phone(body.get("phone"))
     if phone_err:
         return _resp(400, {"error": phone_err})
-    res = _table().update_item(
-        Key={"PK": f"USER#{auth_user['u']}", "SK": "META"},
-        ConditionExpression="attribute_exists(PK)",
-        UpdateExpression="SET phone = :ph",
-        ExpressionAttributeValues={":ph": phone},
-        ReturnValues="ALL_NEW",
-    )
-    return _resp(200, {"user": _public_user(res["Attributes"])})
+    try:
+        res = _table().update_item(
+            Key={"PK": f"USER#{auth_user['u']}", "SK": "META"},
+            ConditionExpression="attribute_exists(PK)",
+            UpdateExpression="SET phone = :ph",
+            ExpressionAttributeValues={":ph": phone},
+            ReturnValues="ALL_NEW",
+        )
+        return _resp(200, {"user": _public_user(res["Attributes"])})
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return _resp(404, {"error": "Account not found."})
+        raise
 
 
 def _handle_coordinator(method: str, parts: list[str], body: dict[str, Any], event: dict[str, Any]) -> dict[str, Any]:
@@ -2048,13 +2168,8 @@ def _handle_coordinator(method: str, parts: list[str], body: dict[str, Any], eve
         return _resp(401, {"error": "Valid City Coordinator passcode required."})
 
     if method == "GET" and parts == ["coordinator", "invites"]:
-        resp = _table().query(
-            IndexName="GSI1",
-            KeyConditionExpression=Key("GSI1PK").eq("INVITES"),
-            ScanIndexForward=False,
-            Limit=60,
-        )
-        return _resp(200, {"invites": [_enrich_invite(i) for i in resp.get("Items", [])]})
+        items = _query_all_gsi1("INVITES", scan_forward=False)[:100]
+        return _resp(200, {"invites": [_enrich_invite(i) for i in items]})
 
     if method == "POST" and parts == ["coordinator", "invites"]:
         role = str(body.get("role") or "volunteer").strip().lower()
@@ -2106,15 +2221,10 @@ def _handle_coordinator(method: str, parts: list[str], body: dict[str, Any], eve
             raise
 
     if method == "GET" and parts == ["coordinator", "applications"]:
-        resp = _table().query(
-            IndexName="GSI1",
-            KeyConditionExpression=Key("GSI1PK").eq("USERS"),
-            ScanIndexForward=False,
-            Limit=100,
-        )
+        items = _query_all_gsi1("USERS", scan_forward=False)
         apps = [
             _public_user(u)
-            for u in resp.get("Items", [])
+            for u in items
             if u.get("role") in ("volunteer", "shelter")
         ]
         apps.sort(key=lambda u: (0 if u["accountStatus"] == "PENDING" else 1, u.get("createdAt") or ""), reverse=False)
@@ -2138,8 +2248,9 @@ def _handle_coordinator(method: str, parts: list[str], body: dict[str, Any], eve
             )
             user_rec = res["Attributes"]
             if new_status == "APPROVED" and user_rec.get("role") == "shelter":
-                created_res = _ensure_shelter_resource(user_rec)
+                created_res, created_hub = _ensure_shelter_resource(user_rec)
                 user_rec["shelterResourceId"] = created_res["resourceId"]
+                user_rec["blanketHubResourceId"] = created_hub["resourceId"]
             return _resp(200, {"user": _public_user(user_rec)})
         except ClientError as exc:
             if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
@@ -2183,12 +2294,7 @@ def _get_donation(donation_id: str) -> dict[str, Any] | None:
 
 
 def _list_all_donations() -> list[dict[str, Any]]:
-    resp = _table().query(
-        IndexName="GSI1",
-        KeyConditionExpression=Key("GSI1PK").eq("DONATIONS"),
-        ScanIndexForward=False,
-    )
-    return resp.get("Items", [])
+    return _query_all_gsi1("DONATIONS", scan_forward=False)
 
 
 def _find_companion_hub(shelter_id: str, zone: str) -> dict[str, Any] | None:
@@ -2444,14 +2550,11 @@ def _handle_donation_action(donation_id: str, action: str, body: dict[str, Any],
         blocked = _blocked_staff_token(event)
         if blocked:
             return blocked
-        if not _check_role(event, ("volunteer",)):
-            return _resp(401, {"error": "Volunteer sign-in or passcode required."})
+        vol_err = _require_volunteer_owner(event, don)
+        if vol_err:
+            return vol_err
         if status != "CLAIMED":
             return _resp(409, {"error": f"Cannot mark pickup in {status}."})
-        auth_user = _get_auth_user(event)
-        caller_uname = str(auth_user["u"]) if auth_user else None
-        if don.get("volunteerUsername") and caller_uname != don.get("volunteerUsername"):
-            return _resp(403, {"error": f"Claimed by {don.get('volunteer')}; only they can mark it picked up."})
         try:
             _table().update_item(
                 Key={"PK": f"DONATION#{donation_id}", "SK": "META"},
@@ -2479,6 +2582,15 @@ def _handle_donation_action(donation_id: str, action: str, body: dict[str, Any],
         )
         if not is_coord and not staff_role and not (is_donor and status == "AWAITING_RECEIPT"):
             return _resp(401, {"error": "Volunteer, shelter, or coordinator permission required to redirect."})
+        if not is_coord:
+            if staff_role == "shelter":
+                own_err = _require_shelter_ownership(event, str(don.get("targetShelterId") or ""))
+                if own_err:
+                    return own_err
+            elif staff_role == "volunteer" and status in ("CLAIMED", "IN_TRANSIT"):
+                vol_err = _require_volunteer_owner(event, don)
+                if vol_err:
+                    return vol_err
         if status not in DONATION_ACTIVE_STATUSES:
             return _resp(409, {"error": f"Cannot redirect donation in {status}."})
 
@@ -2541,20 +2653,15 @@ def _handle_donation_action(donation_id: str, action: str, body: dict[str, Any],
         blocked = _blocked_staff_token(event)
         if blocked:
             return blocked
-        is_coord = _check_coordinator(event)
-        if not is_coord and not _check_role(event, ("shelter",)):
-            return _resp(401, {"error": "Shelter or coordinator access required to confirm receipt."})
-
         target_sid = str(don.get("targetShelterId") or "")
         req_sid = str(body.get("shelterId") or target_sid).strip()
         if req_sid != target_sid:
             return _resp(409, {"error": f"This bundle is routed to {don.get('targetShelterName')}, not {req_sid}."})
 
+        own_err = _require_shelter_ownership(event, target_sid)
+        if own_err:
+            return own_err
         auth_user = _get_auth_user(event)
-        if not is_coord and auth_user and auth_user.get("role") == "shelter":
-            u_rec = _table().get_item(Key={"PK": f"USER#{auth_user['u']}", "SK": "META"}).get("Item") or {}
-            if u_rec.get("shelterResourceId") and u_rec.get("shelterResourceId") != target_sid:
-                return _resp(403, {"error": "Only the destination shelter can confirm receipt of this bundle."})
 
         if status not in ("AWAITING_RECEIPT", "IN_TRANSIT", "CLAIMED"):
             return _resp(409, {"error": f"Cannot confirm receipt when donation is {status}."})
@@ -2709,10 +2816,13 @@ def _handle_donation_action(donation_id: str, action: str, body: dict[str, Any],
                 return _resp(409, {"error": "Donation or shelter changed concurrently; please refresh."})
             raise
 
-        _increment_donation_count(don.get("donorUsername"))
-        _increment_closed_count(don.get("volunteerUsername"))
-        if auth_user and auth_user.get("role") == "shelter":
-            _increment_closed_count(str(auth_user["u"]))
+        donor_u = str(don.get("donorUsername") or "").lower()
+        if donor_u:
+            _increment_donation_count(donor_u)
+        sh_u = str(auth_user["u"]).lower() if auth_user and auth_user.get("role") == "shelter" else ""
+        vol_u = str(don.get("volunteerUsername") or "").lower()
+        for u in ({vol_u, sh_u} - {donor_u, ""}):
+            _increment_closed_count(u)
         return _resp(200, {"donation": _enrich_donation(_get_donation(donation_id), include_contact=True)})  # type: ignore[arg-type]
 
     if action == "cancel":

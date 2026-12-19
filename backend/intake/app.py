@@ -63,13 +63,19 @@ def _parse_body(event: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
+def _kw_match(lowered: str, kw: str) -> bool:
+    if " " in kw:
+        return kw in lowered
+    return bool(re.search(rf"\b{re.escape(kw)}\b", lowered))
+
+
 def _detect_safety_keywords(text: str) -> tuple[bool, bool]:
     lowered = text.lower()
-    medical = any(kw in lowered for kw in MEDICAL_KEYWORDS)
-    child_alone = any(kw in lowered for kw in CHILD_KEYWORDS)
-    if not child_alone and ("child" in lowered or "baccha" in lowered or "bacha" in lowered):
-        if any(w in lowered for w in ("alone", "akela", "akeli", "no parent", "bina")):
+    child_alone = any(_kw_match(lowered, kw) for kw in CHILD_KEYWORDS)
+    if not child_alone and (_kw_match(lowered, "child") or _kw_match(lowered, "baccha") or _kw_match(lowered, "bacha")):
+        if any(_kw_match(lowered, w) for w in ("alone", "akela", "akeli", "no parent", "bina")):
             child_alone = True
+    medical = any(_kw_match(lowered, kw) for kw in MEDICAL_KEYWORDS)
     return medical, child_alone
 
 

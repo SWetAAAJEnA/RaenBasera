@@ -170,6 +170,7 @@ Resources:
           VOLUNTEER_PASSCODE: !Ref VolunteerPasscode
           SHELTER_PASSCODE: !Ref ShelterPasscode
           COORDINATOR_PASSCODE: !Ref CoordinatorPasscode
+          AUTH_SECRET: !Sub "${AWS::StackId}:${GroqApiKey}:${CoordinatorPasscode}"
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref RaenBaseraTable
