@@ -152,8 +152,6 @@ RaenBasera is **not** a replacement for emergency services. Intake, dispatch, an
 | Observability | **Amazon CloudWatch** (Dashboard `raenbasera-run-Ops`, Lambda Error Alarms, custom `RaenBaseraRun` metrics) · **AWS X-Ray** |
 | Security | **AWS IAM** least-privilege per function · `scrypt` password hashing · HMAC-SHA256 tokens |
 
-*\*Note on AI provider:* `IntakeFunction` uses the **AWS Strands Agents SDK** (`strands.Agent` + `OpenAIModel`), configured with Groq (`whisper-large-v3-turbo` + `openai/gpt-oss-120b`) because the new AWS account had `0` Bedrock inference quota during the hackathon build window.
-
 ---
 
 ## Product surfaces (web)
