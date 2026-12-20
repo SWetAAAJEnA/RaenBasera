@@ -1,0 +1,8 @@
+node_modules/
+.next/
+.amplify/
+out/
+.env
+.env.*
+!.env.local.example
+*.tsbuildinfo

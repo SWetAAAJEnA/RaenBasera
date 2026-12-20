@@ -14,6 +14,7 @@
 
 A passerby taps the mic and speaks in Hindi or Hinglish. An S3-backed voice pipeline transcribes speech and extracts a structured draft, enforces emergency safety gates (`112 / 108` medical, `1098` unaccompanied child), locks exactly one shelter bed or starter blanket set in DynamoDB, and tracks handover to verified closure.
 
+**Live Demo (AWS Amplify):** https://raenbasera.amplify.app  
 **SAM template:** [`backend/template.yaml`](backend/template.yaml)
 
 ---
