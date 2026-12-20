@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useParams, useSearchParams } from "next/navigation";
 import { MapPin, RefreshCw, Share2 } from "lucide-react";
 import { apiFetch, CaseItem, cleanResourceName, formatTimeAgo, mapsSearchUrl, whatsappShareUrl, zoneLabel } from "@/lib/api";
 
-export default function PrivateCasePage() {
+function PrivateCaseContent() {
   const params = useParams<{ id: string }>();
   const searchParams = useSearchParams();
   const caseId = params.id;
@@ -199,5 +199,21 @@ export default function PrivateCasePage() {
         )}
       </div>
     </div>
+  );
+}
+
+export default function PrivateCasePage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="card">
+          <p className="muted" style={{ margin: 0 }}>
+            Loading private case tracker...
+          </p>
+        </div>
+      }
+    >
+      <PrivateCaseContent />
+    </Suspense>
   );
 }
